@@ -14,6 +14,7 @@ import (
 
 const (
 	whKeyboardLL = 13
+	whMouseLL    = 14
 	wmKeyDown    = 0x0100
 	wmKeyUp      = 0x0101
 	wmSysKeyDown = 0x0104
@@ -57,6 +58,7 @@ var (
 	lastCtrl       uint32
 	lastSwitch     time.Time
 	requests       = make(chan switchRequest, 8)
+	tones          = make(chan uintptr, 8)
 	diagnostics    chan string
 )
 
@@ -217,12 +219,24 @@ func traceHook(message string) {
 	}
 }
 
-func keyboardHook(code int, wParam, lParam uintptr) uintptr {
+func mouseHook(code int32, wParam, lParam uintptr) uintptr {
+	if code == 0 && standaloneCtrl != 0 {
+		switch wParam {
+		case 0x0201, 0x0204, 0x0207, 0x020B: // WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN.
+			standaloneCtrl = 0
+			traceHook("Skipped: mouse button canceled the Ctrl tap.")
+		}
+	}
 	result, _, _ := callNextHookEx.Call(0, uintptr(code), wParam, lParam)
+	return result
+}
+
+func keyboardHook(code int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
+	result, _, _ := callNextHookEx.Call(0, uintptr(code), wParam, uintptr(lParam))
 	if code != 0 {
 		return result
 	}
-	event := (*hookEvent)(unsafe.Pointer(lParam))
+	event := (*hookEvent)(lParam)
 	if event.Flags&injected != 0 && event.ExtraInfo == inputTag {
 		return result
 	}
@@ -263,16 +277,22 @@ func keyboardHook(code int, wParam, lParam uintptr) uintptr {
 				traceHook("Skipped: repeated Ctrl tap within the debounce interval.")
 				return result
 			}
+			digit, freq := uint16('1'), uintptr(1046)
+			if bit == 2 {
+				digit, freq = '2', 523
+			}
+			lastCtrl, lastSwitch = event.VK, now
+			// Play complete tones in order without blocking input.
+			select {
+			case tones <- freq:
+			default:
+				traceHook("Skipped sound: tap audio queue is full.")
+			}
 			foreground, _, _ := getForegroundWindow.Call()
 			window := foregroundOwner(foreground)
 			if window != 0 {
-				digit := uint16('1')
-				if bit == 2 {
-					digit = '2'
-				}
 				select {
 				case requests <- switchRequest{window: window, foreground: foreground, digit: digit}:
-					lastCtrl, lastSwitch = event.VK, now
 				default:
 					traceHook("Skipped: switch request queue is full.")
 				}
@@ -345,11 +365,6 @@ func switchLayout(req switchRequest, console bool) {
 		return
 	}
 	fmt.Printf("Sent Ctrl+%c\n", req.digit)
-	freq := uintptr(1046)
-	if req.digit == '2' {
-		freq = 523
-	}
-	go beep.Call(freq, uintptr(beepDuration.Milliseconds()))
 }
 
 func runSwitcher(console bool) error {
@@ -360,9 +375,19 @@ func runSwitcher(console bool) error {
 	}
 	hook, _, err := setWindowsHookEx.Call(whKeyboardLL, windows.NewCallback(keyboardHook), 0, 0)
 	if hook == 0 {
-		return fmt.Errorf("SetWindowsHookEx: %w", err)
+		return fmt.Errorf("SetWindowsHookEx WH_KEYBOARD_LL: %w", err)
 	}
 	defer unhookWindowsHookEx.Call(hook)
+	mouse, _, err := setWindowsHookEx.Call(whMouseLL, windows.NewCallback(mouseHook), 0, 0)
+	if mouse == 0 {
+		return fmt.Errorf("SetWindowsHookEx WH_MOUSE_LL: %w", err)
+	}
+	defer unhookWindowsHookEx.Call(mouse)
+	go func() {
+		for freq := range tones {
+			beep.Call(freq, uintptr(beepDuration.Milliseconds()))
+		}
+	}()
 	go func() {
 		for {
 			select {

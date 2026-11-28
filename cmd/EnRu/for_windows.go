@@ -20,6 +20,7 @@ import (
 
 const (
 	WH_KEYBOARD_LL            = 13
+	WH_MOUSE_LL               = 14
 	WM_INPUTLANGCHANGEREQUEST = 0x0050
 	GW_HWNDPREV               = 3
 	wordInputTag              = 0x456E5275
@@ -47,11 +48,12 @@ var (
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	procBeep = kernel32.NewProc("Beep")
 
-	hook        uintptr
-	detector    ctrlDetector
-	switchTo    chan int
-	hookTrace   chan ctrlTrace
-	vncTestMode string // Set only in the two diagnostic builds via -ldflags -X.
+	hook            uintptr
+	mouseHookHandle uintptr
+	detector        ctrlDetector
+	switchTo        chan int
+	hookTrace       chan ctrlTrace
+	vncTestMode     string // Set via -ldflags -X to enable VNC tap tracing.
 )
 
 type KBDLLHOOKSTRUCT struct {
@@ -152,12 +154,23 @@ func setHook() error {
 	}
 
 	hook = r
+	mouse, _, err := procSetWindowsHookEx.Call(WH_MOUSE_LL, windows.NewCallback(mouseHook), 0, 0)
+	if mouse == 0 {
+		unhook()
+		return fmt.Errorf("SetWindowsHookEx WH_MOUSE_LL: %w", err)
+	}
+	mouseHookHandle = mouse
 	return nil
 }
 
 func unhook() {
+	if mouseHookHandle != 0 {
+		procUnhookWindowsHookEx.Call(mouseHookHandle)
+		mouseHookHandle = 0
+	}
 	if hook != 0 {
 		procUnhookWindowsHookEx.Call(hook)
+		hook = 0
 	}
 }
 
@@ -184,12 +197,20 @@ func messageLoop() error {
 	}
 }
 
-func keyboardHook(nCode int, wParam uintptr, lParam uintptr) uintptr {
+func mouseHook(nCode int32, wParam, lParam uintptr) uintptr {
+	if nCode == 0 && detector.mouseEvent(wParam) {
+		traceCtrl("Ctrl: тап отменён кнопкой мыши")
+	}
 	result, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+	return result
+}
+
+func keyboardHook(nCode int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
+	result, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, uintptr(lParam))
 	if nCode != 0 {
 		return result
 	}
-	kb := (*KBDLLHOOKSTRUCT)(unsafe.Pointer(lParam))
+	kb := (*KBDLLHOOKSTRUCT)(lParam)
 	if hookTrace != nil && (kb.VkCode == vkLeftCtrl || kb.VkCode == vkRightCtrl || kb.VkCode == 0x11) {
 		queueCtrlTrace(ctrlTrace{event: *kb, wm: wParam})
 	}
@@ -199,7 +220,7 @@ func keyboardHook(nCode int, wParam uintptr, lParam uintptr) uintptr {
 		}
 		return result
 	}
-	index, trace := detector.event(wParam, kb.VkCode, time.Now(), vncTestMode == "release")
+	index, trace := detector.event(wParam, kb.VkCode, time.Now())
 	traceCtrl(trace)
 	if index >= 0 {
 		select {

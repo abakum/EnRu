@@ -17,7 +17,19 @@ type ctrlDetector struct {
 	lastTime        time.Time
 }
 
-func (d *ctrlDetector) event(message uintptr, key uint32, now time.Time, releaseOnly bool) (int, string) {
+func (d *ctrlDetector) mouseEvent(message uintptr) bool {
+	if d.candidate == 0 {
+		return false
+	}
+	switch message {
+	case 0x0201, 0x0204, 0x0207, 0x020B: // WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN.
+		d.candidate = 0
+		return true
+	}
+	return false
+}
+
+func (d *ctrlDetector) event(message uintptr, key uint32, now time.Time) (int, string) {
 	var bit uint8
 	var side string
 	switch key {
@@ -56,7 +68,7 @@ func (d *ctrlDetector) event(message uintptr, key uint32, now time.Time, release
 		if message == wmSysKeyUp {
 			return -1, side + " Ctrl: WM_SYSKEYUP, пропуск"
 		}
-		if !releaseOnly && !standalone {
+		if !standalone {
 			return -1, side + " Ctrl: WM_KEYUP, не одиночный тап"
 		}
 		if d.last == bit && now.Sub(d.lastTime) < debounceMs*time.Millisecond {
