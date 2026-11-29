@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/abakum/EnRu/internal/winhotkey"
 	version "github.com/abakum/version/lib"
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
@@ -29,7 +30,6 @@ var _ = version.Ver
 var VERSION string
 
 const description = "c1c2 Keyboard Layout Switcher"
-const hotkeyDialog = "input.dll,,{C07337D3-DB2C-4D0B-9A93-B722A6C106E2}{HOTKEYS}"
 
 func main() {
 	args := os.Args[1:]
@@ -38,7 +38,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		var settingsErr hotkeySettingsError
 		if errors.As(err, &settingsErr) {
-			printManualSetup(args[0] == "install")
+			printManualSetup()
 		}
 	}
 	if len(args) == 0 || (args[0] != "console" && args[0] != "--background" && args[0] != "--startup") {
@@ -95,38 +95,68 @@ func run(args []string) error {
 	fmt.Printf("%s %s %s Built with %s, Windows %d.%d.%d on %s\n",
 		description, exe, strings.TrimSpace(VERSION), runtime.Version(), major, minor, build, runtime.GOARCH)
 
-	var applyHotkeySettings func() error
-	if command == "install" || command == "uninstall" {
-		printSavedDirectHotkeys("Before")
-		defer printSavedDirectHotkeys("After")
-		applyHotkeySettings, err = prepareHotkeys(command == "install")
-		if err != nil {
-			return hotkeySettingsError{fmt.Errorf("cannot prepare layout shortcuts: %w", err)}
-		}
-	}
-	if command == "install" {
-		if err := applyHotkeySettings(); err != nil {
-			return hotkeySettingsError{fmt.Errorf("cannot install layout shortcuts: %w", err)}
-		}
-		if err := configureAutostart(exe, true); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: Startup setup failed; continuing with background launch: %v\n", err)
-		}
-	}
-	if err := stopTask(filepath.Base(exe)); err != nil {
+	stop := func() error {
+		err := stopTask(filepath.Base(exe))
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) && !windows.GetCurrentProcessToken().IsElevated() {
 			return fmt.Errorf("cannot stop the existing instance; run c1c2 as administrator: %w", err)
 		}
 		return err
 	}
+	if command == "uninstall" {
+		err, dialogErr := winhotkey.RemoveSwitcher(stop, func() error { return configureAutostart(exe, false) }, winhotkey.OpenHotkeySettings)
+		fmt.Println("System keyboard shortcuts were left unchanged.")
+		if err != nil {
+			return fmt.Errorf("cannot complete c1c2 removal: %w", err)
+		}
+		if dialogErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: cannot open Advanced Key Settings: %v\n", dialogErr)
+			fmt.Println("Open manually: " + winhotkey.HotkeySettingsCommand)
+		}
+		return nil
+	}
 	switch command {
-	case "uninstall":
-		if err := configureAutostart(exe, false); err != nil {
-			return err
+	case "install":
+		winhotkey.PrintActiveDirectHotkeys("before install")
+	case "", "start", "console":
+		winhotkey.PrintActiveDirectHotkeys("at startup")
+	}
+	if command == "install" {
+		_, tips, err := winhotkey.ProfileLayouts(2)
+		if err != nil {
+			return hotkeySettingsError{fmt.Errorf("preflight: cannot read the layout order: %w", err)}
 		}
-		if err := applyHotkeySettings(); err != nil {
-			return hotkeySettingsError{fmt.Errorf("c1c2 stopped and Startup shortcut removed, but shortcut cleanup failed: %w", err)}
+		targets, err := winhotkey.LoadedLayouts(tips)
+		if err != nil {
+			return hotkeySettingsError{fmt.Errorf("preflight: cannot resolve the first two layouts: %w", err)}
 		}
-		return openHotkeySettings("Uninstall")
+		results, err := winhotkey.Install(tips, [2]uintptr{targets[0], targets[1]})
+		if err != nil {
+			return hotkeySettingsError{fmt.Errorf("cannot install layout shortcuts: %w", err)}
+		}
+		for i, result := range results {
+			h := result.Shortcut
+			fmt.Printf("%d. %s (HKL 0x%X): ", i+1, tips[i], h.HKL)
+			switch result.Status {
+			case winhotkey.Kept:
+				fmt.Printf("kept existing %s (slot 0x%X)\n", h.Shortcut(), h.Slot)
+			case winhotkey.KeptUnusable:
+				fmt.Printf("kept existing shortcut (slot 0x%X); warning: the shortcut is unsupported or conflicts\n", h.Slot)
+			case winhotkey.Added:
+				fmt.Printf("added %s (slot 0x%X)\n", h.Shortcut(), h.Slot)
+			case winhotkey.NoSlot:
+				fmt.Println("skipped: no free direct slot")
+			case winhotkey.NoShortcut:
+				fmt.Println("skipped: no free supported shortcut in the available system tables")
+			}
+		}
+		if err := configureAutostart(exe, true); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Startup setup failed; continuing with background launch: %v\n", err)
+		}
+	}
+	if err := stop(); err != nil {
+		return err
+	}
+	switch command {
 	case "stop":
 		return nil
 	case "console":
@@ -135,8 +165,9 @@ func run(args []string) error {
 
 	if command != "install" {
 		fmt.Println("Commands: install, start, uninstall, stop, console")
-		fmt.Println("install assigns layout shortcuts Ctrl+1 through Ctrl+9, then Ctrl+0, adds a Startup shortcut, and starts c1c2.")
-		fmt.Println("uninstall stops c1c2 and removes the Startup shortcut and all direct layout shortcuts, including manually assigned ones.")
+		fmt.Println("install adds missing direct shortcuts for the first two layouts, adds a Startup shortcut, and starts c1c2.")
+		fmt.Println("uninstall stops c1c2, removes its Startup shortcut, and opens Advanced Key Settings without changing bindings.")
+		fmt.Println("When switching from EnRu, run EnRu stop first.")
 		fmt.Println("start (or no command) starts c1c2 in the background; stop ends it; console runs it in the foreground.")
 	}
 	cmd := exec.Command(exe, "--background")
@@ -147,22 +178,11 @@ func run(args []string) error {
 	defer cmd.Process.Release()
 	fmt.Println("Started in the background.")
 	if command == "install" {
-		return openHotkeySettings("Install")
+		if err := winhotkey.OpenHotkeySettings(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: cannot open Advanced Key Settings: %v\n", err)
+			fmt.Println("Open manually: " + winhotkey.HotkeySettingsCommand)
+		}
 	}
-	return nil
-}
-
-func openHotkeySettings(operation string) error {
-	dir, err := windows.GetSystemDirectory()
-	if err != nil {
-		return fmt.Errorf("%s completed, but cannot locate Advanced Key Settings launcher: %w", operation, err)
-	}
-	cmd := exec.Command(filepath.Join(dir, "rundll32.exe"), "shell32.dll,Control_RunDLL", hotkeyDialog)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW, NoInheritHandles: true}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("%s completed, but cannot open Advanced Key Settings: %w", operation, err)
-	}
-	_ = cmd.Process.Release()
 	return nil
 }
 
@@ -287,13 +307,9 @@ func shortcutError(operation string, err error) error {
 	return fmt.Errorf("%s: %w", operation, err)
 }
 
-func printManualSetup(install bool) {
+func printManualSetup() {
 	fmt.Println("To change layout shortcuts manually, open Advanced Key Settings from Command Prompt:")
-	fmt.Println("  rundll32.exe shell32.dll,Control_RunDLL " + hotkeyDialog)
-	if !install {
-		fmt.Println("For each assigned layout: Change Key Sequence > clear Enable Key Sequence > OK. Skip 'Between input languages'. Then click Apply.")
-		return
-	}
-	fmt.Println("Select an input language > Change Key Sequence > Enable Key Sequence > assign Ctrl+1 > OK.")
-	fmt.Println("Repeat for another input language with Ctrl+2, then click Apply. Skip 'Between input languages'.")
+	fmt.Println("  " + winhotkey.HotkeySettingsCommand)
+	fmt.Println("For an unassigned layout among the first two, select Change Key Sequence > Enable Key Sequence and choose an unused Ctrl+top-row digit.")
+	fmt.Println("Leave other assignments, including 'Between input languages', unchanged. Click Apply and restart c1c2 after changes.")
 }

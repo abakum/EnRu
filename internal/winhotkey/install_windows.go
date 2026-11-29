@@ -1,14 +1,17 @@
-package main
+package winhotkey
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -16,16 +19,16 @@ import (
 )
 
 var (
-	hotkeyDLL      = windows.NewLazySystemDLL("imm32.dll")
-	immGetHotkey   = hotkeyDLL.NewProc("ImmGetHotKey")
-	immSetHotkey   = hotkeyDLL.NewProc("ImmSetHotKey")
-	layoutList     = user32.NewProc("GetKeyboardLayoutList")
-	activateLayout = user32.NewProc("ActivateKeyboardLayout")
-	layoutName     = user32.NewProc("GetKeyboardLayoutNameW")
-	getLocaleInfo  = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetLocaleInfoW")
+	installSetHotkey = windows.NewLazySystemDLL("imm32.dll").NewProc("ImmSetHotKey")
+	installUser32    = windows.NewLazySystemDLL("user32.dll")
+	activateLayout   = installUser32.NewProc("ActivateKeyboardLayout")
+	currentLayout    = installUser32.NewProc("GetKeyboardLayout")
+	layoutName       = installUser32.NewProc("GetKeyboardLayoutNameW")
 )
 
-func profileLayouts(limit int) (firstLanguage string, tips []string, err error) {
+// ProfileLayouts resolves the profile's ordering, not the order of loaded HKLs.
+// A zero limit requires the complete profile; unsupported methods are errors.
+func ProfileLayouts(limit int) (firstLanguage string, tips []string, err error) {
 	root, err := registry.OpenKey(registry.CURRENT_USER, `Control Panel\International\User Profile`, registry.READ)
 	if err != nil {
 		return "", nil, fmt.Errorf("не удалось открыть языковой профиль Windows: %w", err)
@@ -164,14 +167,10 @@ func languageLayouts(root registry.Key, lang string, limit int) ([]string, error
 	return ordered, nil
 }
 
-func loadedLayouts(tips []string) (_ []uint32, _ map[uint32]uintptr, err error) {
-	n, _, _ := layoutList.Call(0, 0)
-	if n == 0 || n > 65536 {
-		return nil, nil, errors.New("не удалось получить список загруженных раскладок")
-	}
-	layouts := make([]uintptr, int(n)+1)
-	if count, _, _ := layoutList.Call(uintptr(len(layouts)), uintptr(unsafe.Pointer(&layouts[0]))); count != n {
-		return nil, nil, errors.New("список загруженных раскладок изменился при чтении")
+func LoadedLayouts(tips []string) (_ []uintptr, err error) {
+	layouts, err := LoadedLayoutList()
+	if err != nil {
+		return nil, err
 	}
 	// GetKeyboardLayoutNameW читает активную раскладку текущего OS-потока.
 	runtime.LockOSThread()
@@ -181,13 +180,13 @@ func loadedLayouts(tips []string) (_ []uint32, _ map[uint32]uintptr, err error) 
 		if previous != 0 {
 			if ok, _, callErr := activateLayout.Call(previous, 0); ok == 0 {
 				err = errors.Join(err, fmt.Errorf("не удалось восстановить раскладку текущего потока: %v", callErr))
-			} else if active, _, _ := procGetKeyboardLayout.Call(0); active != previous {
+			} else if active, _, _ := currentLayout.Call(0); active != previous {
 				err = errors.Join(err, errors.New("не удалось подтвердить восстановление раскладки текущего потока"))
 			}
 		}
 	}()
 	byTIP := make(map[string]uintptr)
-	for _, hkl := range layouts[:n] {
+	for _, hkl := range layouts {
 		if hkl <= 1 {
 			continue
 		}
@@ -197,45 +196,43 @@ func loadedLayouts(tips []string) (_ []uint32, _ map[uint32]uintptr, err error) 
 		}
 		old, _, callErr := activateLayout.Call(hkl, 0)
 		if old == 0 {
-			return nil, nil, fmt.Errorf("не удалось активировать HKL 0x%X для проверки: %v", hkl, callErr)
+			return nil, fmt.Errorf("cannot activate HKL 0x%X for identification: %v", hkl, callErr)
 		}
 		if previous == 0 {
 			previous = old
 		}
-		if active, _, _ := procGetKeyboardLayout.Call(0); active != hkl {
-			return nil, nil, fmt.Errorf("не удалось подтвердить активную раскладку HKL 0x%X", hkl)
+		if active, _, _ := currentLayout.Call(0); active != hkl {
+			return nil, fmt.Errorf("cannot verify active HKL 0x%X", hkl)
 		}
 		var name [9]uint16
 		if ok, _, _ := layoutName.Call(uintptr(unsafe.Pointer(&name[0]))); ok == 0 {
-			return nil, nil, fmt.Errorf("не удалось определить имя загруженной раскладки HKL 0x%X", hkl)
+			return nil, fmt.Errorf("cannot identify loaded HKL 0x%X", hkl)
 		}
 		tip := prefix + strings.ToLower(windows.UTF16ToString(name[:]))
 		if !slices.Contains(tips, tip) {
 			continue
 		}
 		if old := byTIP[tip]; old != 0 && old != hkl {
-			return nil, nil, fmt.Errorf("несколько загруженных раскладок соответствуют %s", tip)
+			return nil, fmt.Errorf("multiple loaded keyboard layouts match %s", tip)
 		}
 		byTIP[tip] = hkl
 	}
-	targets := make([]uint32, 0, len(tips))
-	handles := make(map[uint32]uintptr, len(tips))
+	targets := make([]uintptr, 0, len(tips))
 	for _, tip := range tips {
 		hkl := byTIP[tip]
 		if hkl == 0 {
-			return nil, nil, fmt.Errorf("нет загруженной раскладки, соответствующей %s", tip)
+			return nil, fmt.Errorf("no loaded keyboard layout matches %s", tip)
 		}
-		if handles[uint32(hkl)] != 0 {
-			return nil, nil, fmt.Errorf("повторная цель раскладки для %s", tip)
+		if slices.Contains(targets, hkl) {
+			return nil, fmt.Errorf("duplicate layout handle for %s", tip)
 		}
-		targets = append(targets, uint32(hkl))
-		handles[uint32(hkl)] = hkl
+		targets = append(targets, hkl)
 	}
-	return targets, handles, nil
+	return targets, nil
 }
 
-func savedHotkeys() (map[uint32]hotkey, error) {
-	bindings := make(map[uint32]hotkey)
+func savedHotkeys() (map[uint32]Hotkey, error) {
+	bindings := make(map[uint32]Hotkey)
 	root, err := registry.OpenKey(registry.CURRENT_USER, `Control Panel\Input Method\Hot Keys`, registry.READ)
 	if errors.Is(err, registry.ErrNotExist) {
 		return bindings, nil
@@ -257,8 +254,9 @@ func savedHotkeys() (map[uint32]hotkey, error) {
 		if err != nil {
 			return nil, err
 		}
-		var b hotkey
-		fields := [3]*uint32{&b.modifiers, &b.key, &b.target}
+		b := Hotkey{Slot: uint32(slot)}
+		var target uint32
+		fields := [3]*uint32{&b.Modifiers, &b.VK, &target}
 		for i, field := range [...]string{"Key Modifiers", "Virtual Key", "Target IME"} {
 			data, _, err := k.GetBinaryValue(field)
 			if err != nil || len(data) != 4 {
@@ -268,7 +266,8 @@ func savedHotkeys() (map[uint32]hotkey, error) {
 			*fields[i] = binary.LittleEndian.Uint32(data)
 		}
 		k.Close()
-		if directSlot(uint32(slot)) && (b.key == 0 || b.target == 0) {
+		b.HKL = uintptr(target)
+		if slot >= FirstDirect && slot <= LastDirect && (b.VK == 0 || target == 0) {
 			return nil, fmt.Errorf("некорректное прямое сочетание в слоте %s", name)
 		}
 		bindings[uint32(slot)] = b
@@ -276,140 +275,145 @@ func savedHotkeys() (map[uint32]hotkey, error) {
 	return bindings, nil
 }
 
-func languageLabel(langID uint16) string {
-	const localizedDisplayName = 0x2 // LOCALE_SLANGUAGE
-	var name [128]uint16
-	n, _, _ := getLocaleInfo.Call(uintptr(langID), localizedDisplayName, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)))
-	if n <= 1 || n > uintptr(len(name)) {
-		return ""
-	}
-	return " (" + windows.UTF16ToString(name[:n]) + ")"
-}
-
-func printSavedDirectHotkeys(stage string) {
-	fmt.Printf("%s: сохранённые прямые сочетания раскладок\n", stage)
+func readInstallHotkeys() (map[uint32]Hotkey, error) {
 	saved, err := savedHotkeys()
 	if err != nil {
-		fmt.Printf("  Не удалось прочитать сохранённые сочетания: %v\n", err)
+		return nil, fmt.Errorf("cannot read saved shortcuts: %w", err)
+	}
+	return agreeInstallHotkeys(saved, ReadHotkey)
+}
+
+func PrintActiveDirectHotkeys(stage string) {
+	fmt.Printf("Active direct shortcuts %s (ImmGetHotKey):\n", stage)
+	if err := immGetHotkey.Find(); err != nil {
+		fmt.Printf("  ImmGetHotKey unavailable: %v\n", err)
 		return
 	}
-	count := 0
-	for slot := uint32(firstDirect); slot <= lastDirect; slot++ {
-		b, ok := saved[slot]
-		if !ok {
-			continue
+	found := false
+	for slot := uint32(FirstDirect); slot <= LastDirect; slot++ {
+		if h, ok := ReadHotkey(slot); ok {
+			fmt.Printf("  slot=0x%03X modifiers=0x%04X VK=0x%02X HKL=0x%08X\n", slot, h.Modifiers, h.VK, h.HKL)
+			found = true
 		}
-		key := fmt.Sprintf("модификаторы 0x%04X, виртуальная клавиша 0x%02X", b.modifiers, b.key)
-		if b.modifiers == ctrlDigits && b.key >= '0' && b.key <= '9' {
-			key = fmt.Sprintf("Ctrl+%c", b.key)
-		}
-		fmt.Printf("  Слот 0x%03X: %s -> HKL 0x%08X%s\n", slot, key, b.target, languageLabel(uint16(b.target)))
-		count++
 	}
-	if count == 0 {
-		fmt.Println("  Нет")
+	if !found {
+		fmt.Println("  No active direct shortcuts found.")
 	}
 }
 
-func readHotkeys() (map[uint32]hotkey, map[uint32]uintptr, error) {
-	saved, err := savedHotkeys()
-	if err != nil {
-		return nil, nil, fmt.Errorf("не удалось прочитать сохранённые сочетания: %w", err)
-	}
-	handles := make(map[uint32]uintptr)
-	for slot := uint32(firstDirect); slot <= lastDirect; slot++ {
-		var b hotkey
-		var hkl uintptr
-		ok, _, _ := immGetHotkey.Call(uintptr(slot), uintptr(unsafe.Pointer(&b.modifiers)), uintptr(unsafe.Pointer(&b.key)), uintptr(unsafe.Pointer(&hkl)))
-		entry, exists := saved[slot]
-		b.target = uint32(hkl)
-		if (ok != 0) != exists || (exists && b != entry) {
-			return nil, nil, fmt.Errorf("активное и сохранённое сочетания различаются в слоте 0x%X", slot)
-		}
-		if exists {
-			if old := handles[b.target]; old != 0 && old != hkl {
-				return nil, nil, fmt.Errorf("неоднозначный HKL для цели 0x%08X", b.target)
-			}
-			handles[b.target] = hkl
-		}
-	}
-	return saved, handles, nil
-}
-
-func prepareHotkeys(tips []string, targets []uint32, loaded map[uint32]uintptr) (func() error, error) {
-	install := targets != nil
-	if install && len(tips) != len(targets) {
-		return nil, errors.New("число методов ввода не совпадает с числом целей раскладок")
+// Install verifies the interactive account and the exact ordered pair before
+// adding any shortcuts. The caller supplies the pair it will use on startup.
+func Install(tips []string, targets [2]uintptr) (results [2]InstallResult, err error) {
+	if err := CheckInteractiveUser(); err != nil {
+		return results, fmt.Errorf("preflight: %w", err)
 	}
 	if err := immGetHotkey.Find(); err != nil {
-		return nil, fmt.Errorf("недоступна функция ImmGetHotKey: %w", err)
+		return results, fmt.Errorf("preflight: ImmGetHotKey unavailable: %w", err)
 	}
-	if err := immSetHotkey.Find(); err != nil {
-		return nil, fmt.Errorf("недоступна функция ImmSetHotKey: %w", err)
-	}
-	before, handles, err := readHotkeys()
+	before, err := readInstallHotkeys()
 	if err != nil {
-		return nil, err
+		return results, fmt.Errorf("preflight: %w", err)
 	}
-	for _, target := range targets {
-		hkl := loaded[target]
-		if hkl == 0 || uint32(hkl) != target {
-			return nil, fmt.Errorf("нет подходящего загруженного HKL для цели 0x%08X", target)
-		}
-		if old := handles[target]; old != 0 && old != hkl {
-			return nil, fmt.Errorf("HKL активного сочетания и загруженной раскладки различаются для цели 0x%08X", target)
-		}
-		handles[target] = hkl
-	}
-	want, err := planHotkeys(before, targets)
+	_, currentTips, err := ProfileLayouts(2)
 	if err != nil {
-		return nil, err
+		return results, fmt.Errorf("preflight: %w", err)
 	}
-	tips = slices.Clone(tips)
-	return func() error {
-		read := func() (map[uint32]hotkey, error) {
-			current, live, err := readHotkeys()
-			if err != nil {
-				return nil, err
-			}
-			for target, hkl := range live {
-				if hkl != handles[target] {
-					return nil, fmt.Errorf("изменился HKL сочетания для цели 0x%08X", target)
-				}
-			}
-			return current, nil
+	if !slices.Equal(currentTips, tips) {
+		return results, errors.New("preflight: the first two input methods changed")
+	}
+	currentHKLs, err := LoadedLayouts(currentTips)
+	if err != nil {
+		return results, fmt.Errorf("preflight: %w", err)
+	}
+	if !slices.Equal(currentHKLs, targets[:]) {
+		return results, errors.New("preflight: loaded layout handles changed")
+	}
+	for slot, h := range before {
+		if slot < FirstDirect || slot > LastDirect {
+			continue
 		}
-		current, err := read()
-		if err != nil {
-			return fmt.Errorf("изменения не применены: %w", err)
-		}
-		if !maps.Equal(current, before) {
-			return errors.New("сочетания изменились после предварительной проверки; изменения не применены")
-		}
-		set := func(slot uint32, b hotkey) error {
-			hkl := handles[b.target]
-			if b.key != 0 && hkl == 0 {
-				return fmt.Errorf("нет HKL для цели 0x%08X", b.target)
-			}
-			ok, _, callErr := immSetHotkey.Call(uintptr(slot), uintptr(b.modifiers), uintptr(b.key), hkl)
-			if ok == 0 {
-				return fmt.Errorf("вызов ImmSetHotKey для слота 0x%X завершился неудачно (ошибка Windows: %v)", slot, callErr)
-			}
-			return nil
-		}
-		if err := updateHotkeys(before, want, set, read); err != nil {
-			return err
-		}
-		if !install {
-			fmt.Printf("Снято прямых сочетаний: %d. Очистка подтверждена в текущем сеансе и в сохранённых настройках.\n", len(before)-len(want))
-			return nil
-		}
-		for i, tip := range tips {
-			if layoutDigit(i) == 0 {
-				fmt.Printf("%d. %s: без прямого сочетания (доступно только 10 сочетаний)\n", i+1, tip)
+		for _, target := range targets {
+			if uint32(h.HKL) == uint32(target) && h.HKL != target {
+				return results, fmt.Errorf("preflight: full HKL differs for slot 0x%X", slot)
 			}
 		}
-		fmt.Println("Прямые сочетания проверены в текущем сеансе и в сохранённых настройках.")
+	}
+	results, err = planInstall(before, targets)
+	if err != nil {
+		return results, fmt.Errorf("preflight: %w", err)
+	}
+	if results[0].Status != Added && results[1].Status != Added {
+		return results, nil
+	}
+	if err := installSetHotkey.Find(); err != nil {
+		return results, fmt.Errorf("preflight: ImmSetHotKey unavailable: %w", err)
+	}
+	return results, applyInstall(before, results, readInstallHotkeys, func(slot uint32, b Hotkey) error {
+		ok, _, callErr := installSetHotkey.Call(uintptr(slot), uintptr(b.Modifiers), uintptr(b.VK), b.HKL)
+		if ok == 0 {
+			return fmt.Errorf("writing slot 0x%X via ImmSetHotKey: %v", slot, callErr)
+		}
 		return nil
-	}, nil
+	})
+}
+
+func CheckInteractiveUser() error {
+	hwnd, _, _ := installUser32.NewProc("GetShellWindow").Call()
+	if hwnd == 0 {
+		return errors.New("Windows shell window not found")
+	}
+	var pid uint32
+	if tid, _, err := installUser32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&pid))); tid == 0 || pid == 0 {
+		return fmt.Errorf("cannot identify the Windows shell process: %v", err)
+	}
+	var shellSession, ownSession uint32
+	if err := windows.ProcessIdToSessionId(pid, &shellSession); err != nil {
+		return err
+	}
+	if err := windows.ProcessIdToSessionId(uint32(os.Getpid()), &ownSession); err != nil {
+		return err
+	}
+	if shellSession != ownSession {
+		return errors.New("command and Windows shell are in different sessions")
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(process)
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return err
+	}
+	defer token.Close()
+	shell, err := token.GetTokenUser()
+	if err != nil {
+		return err
+	}
+	own, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return err
+	}
+	if !shell.User.Sid.Equals(own.User.Sid) {
+		return fmt.Errorf("command runs under a different account (command SID: %s, shell SID: %s)", own.User.Sid, shell.User.Sid)
+	}
+	return nil
+}
+
+const hotkeyDialog = "input.dll,,{C07337D3-DB2C-4D0B-9A93-B722A6C106E2}{HOTKEYS}"
+
+const HotkeySettingsCommand = "rundll32.exe shell32.dll,Control_RunDLL " + hotkeyDialog
+
+func OpenHotkeySettings() error {
+	dir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(filepath.Join(dir, "rundll32.exe"), "shell32.dll,Control_RunDLL", hotkeyDialog)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW, NoInheritHandles: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
 }

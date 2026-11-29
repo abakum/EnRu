@@ -14,17 +14,19 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/abakum/EnRu/internal/winhotkey"
 	"github.com/jxeng/shortcut"
 	"golang.org/x/sys/windows"
 )
 
 const (
-	WH_KEYBOARD_LL            = 13
-	WH_MOUSE_LL               = 14
-	WM_INPUTLANGCHANGEREQUEST = 0x0050
-	GW_HWNDPREV               = 3
-	wordInputTag              = 0x456E5275
-	llkhfInjected             = 0x10
+	WH_KEYBOARD_LL                 = 13
+	WH_MOUSE_LL                    = 14
+	WM_INPUTLANGCHANGEREQUEST      = 0x0050
+	GW_HWNDPREV                    = 3
+	spiGetThreadLocalInputSettings = 0x104E
+	inputTag                       = 0x456E5275
+	llkhfInjected                  = 0x10
 )
 
 var (
@@ -42,8 +44,7 @@ var (
 	procGetClassName             = user32.NewProc("GetClassNameW")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
 	procGetKeyboardLayout        = user32.NewProc("GetKeyboardLayout")
-	procSendInput                = user32.NewProc("SendInput")
-	procGetAsyncKeyState         = user32.NewProc("GetAsyncKeyState")
+	procSystemParametersInfo     = user32.NewProc("SystemParametersInfoW")
 
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	procBeep = kernel32.NewProc("Beep")
@@ -51,7 +52,7 @@ var (
 	hook            uintptr
 	mouseHookHandle uintptr
 	detector        ctrlDetector
-	switchTo        chan int
+	switchTo        chan switchRequest
 	hookTrace       chan ctrlTrace
 	vncTestMode     string // Set via -ldflags -X to enable VNC tap tracing.
 )
@@ -70,6 +71,31 @@ type ctrlTrace struct {
 	wm      uintptr
 }
 
+type switchRequest struct {
+	index      int
+	foreground winhotkey.Foreground
+}
+
+func readInputScope() (bool, error) {
+	var local int32
+	ok, _, err := procSystemParametersInfo.Call(spiGetThreadLocalInputSettings, 0, uintptr(unsafe.Pointer(&local)), 0)
+	if ok == 0 {
+		return false, fmt.Errorf("SystemParametersInfoW: %w", err)
+	}
+	return local != 0, nil
+}
+
+func printInputScope(local bool, err error) {
+	switch {
+	case err != nil:
+		fmt.Printf("Область ввода не определена: %v; используется прежний маршрут EnRu\n", err)
+	case local:
+		fmt.Println("Область ввода: разная для окон (SPI=TRUE); используется эмуляция сочетаний")
+	default:
+		fmt.Println("Область ввода: общая (SPI=FALSE); используется прежний маршрут EnRu")
+	}
+}
+
 type MSG struct {
 	HWND    uintptr
 	Message uint32
@@ -82,16 +108,6 @@ type MSG struct {
 
 type POINT struct {
 	X, Y int32
-}
-
-type keyboardInput struct {
-	Type uint32
-	Key  struct {
-		VK, Scan    uint16
-		Flags, Time uint32
-		ExtraInfo   uintptr
-	}
-	_ [8]byte // The Win32 INPUT union is sized for MOUSEINPUT.
 }
 
 // Abs возвращает абсолютный путь, приводя букву диска к нижнему регистру (только для Windows).
@@ -214,7 +230,7 @@ func keyboardHook(nCode int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
 	if hookTrace != nil && (kb.VkCode == vkLeftCtrl || kb.VkCode == vkRightCtrl || kb.VkCode == 0x11) {
 		queueCtrlTrace(ctrlTrace{event: *kb, wm: wParam})
 	}
-	if kb.Flags&llkhfInjected != 0 && kb.DwExtraInfo == wordInputTag {
+	if kb.Flags&llkhfInjected != 0 && kb.DwExtraInfo == inputTag {
 		if kb.VkCode == vkLeftCtrl || kb.VkCode == vkRightCtrl {
 			traceCtrl("Ctrl: собственное событие SendInput пропущено")
 		}
@@ -223,8 +239,9 @@ func keyboardHook(nCode int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
 	index, trace := detector.event(wParam, kb.VkCode, time.Now())
 	traceCtrl(trace)
 	if index >= 0 {
+		foreground := winhotkey.CaptureForeground()
 		select {
-		case switchTo <- index:
+		case switchTo <- switchRequest{index: index, foreground: foreground}:
 			traceCtrl("Ctrl: запрос переключения принят")
 		default:
 			traceCtrl("Ctrl: очередь переключений заполнена")
@@ -246,7 +263,7 @@ func queueCtrlTrace(entry ctrlTrace) {
 	}
 }
 
-func switchLanguage(hkl uintptr, layoutID string, digit uint16) {
+func switchLanguage(hkl uintptr, layoutID string, switchWord func(uintptr)) {
 	hwnd, _, err := procGetForegroundWindow.Call()
 	if hwnd == 0 {
 		fmt.Printf("GetForegroundWindow: %v\n", err)
@@ -255,40 +272,48 @@ func switchLanguage(hkl uintptr, layoutID string, digit uint16) {
 
 	class := getWindowClass(hwnd)
 	if class == "OpusApp" {
-		switchWordLayout(hwnd, hkl, digit)
+		switchWord(hwnd)
 		return
 	}
+	class, matched, skipped := switchLegacyWindows(hwnd, class, hkl, getWindowClass, func(hwnd uintptr) uintptr {
+		prev, _, _ := procGetWindow.Call(hwnd, GW_HWNDPREV)
+		return prev
+	}, func(hwnd, hkl uintptr) {
+		procPostMessage.Call(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl)
+		time.Sleep(7 * time.Millisecond)
+	}, getKeyboardLayout, func(hwnd uintptr) {
+		procSetForegroundWindow.Call(hwnd)
+	})
+	if matched {
+		fmt.Printf("Переключили %s на: %s\n", class, layoutID)
+	} else if !skipped {
+		fmt.Printf("Не удалось переключиться на: %s\n", layoutID)
+	}
+}
+
+func switchLegacyWindows(hwnd uintptr, class string, hkl uintptr, windowClass func(uintptr) string, prev func(uintptr) uintptr, post func(uintptr, uintptr), layout func(uintptr) uintptr, activate func(uintptr)) (classAtSuccess string, matched, skipped bool) {
 	// Итерируем через цепочку окон
 	for hwnd != 0 {
-		if getWindowClass(hwnd) == "OpusApp" {
-			return
+		if windowClass(hwnd) == "OpusApp" {
+			return "", false, true
 		}
-
-		procPostMessage.Call(
-			hwnd,
-			WM_INPUTLANGCHANGEREQUEST,
-			0,
-			hkl,
-		)
-
-		time.Sleep(7 * time.Millisecond)
+		post(hwnd, hkl)
 
 		// Проверяем успешность
-		if getKeyboardLayout(hwnd) == hkl {
-			fmt.Printf("Переключили %s на: %s\n", class, layoutID)
-			return
+		if layout(hwnd) == hkl {
+			return class, true, false
 		}
 		// Переходим к предыдущему окну
-		hwnd, _, _ = procGetWindow.Call(hwnd, GW_HWNDPREV)
+		hwnd = prev(hwnd)
 
 		// Для панели задач активируем следующее окно
 		if class == "Shell_TrayWnd" && hwnd != 0 {
-			procSetForegroundWindow.Call(hwnd)
-			class = getWindowClass(hwnd)
+			activate(hwnd)
+			class = windowClass(hwnd)
 		}
 	}
 
-	fmt.Printf("Не удалось переключиться на: %s\n", layoutID)
+	return "", false, false
 }
 
 func getWindowClass(hwnd uintptr) string {
@@ -329,58 +354,6 @@ func getKeyboardLayout(hwnd uintptr) uintptr {
 
 	layout, _, _ := procGetKeyboardLayout.Call(tid)
 	return layout
-}
-
-func switchWordLayout(word, hkl uintptr, digit uint16) {
-	// Do not send an editing shortcut to Word when the system binding is missing or stale.
-	matched := false
-	if immGetHotkey.Find() == nil {
-		for slot := uintptr(firstDirect); slot <= lastDirect; slot++ {
-			var modifiers, key uint32
-			var target uintptr
-			ok, _, _ := immGetHotkey.Call(slot, uintptr(unsafe.Pointer(&modifiers)), uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&target)))
-			if ok != 0 && key == uint32(digit) && modifiers == ctrlDigits && target == hkl {
-				matched = true
-				break
-			}
-		}
-	}
-	if !matched {
-		fmt.Printf("Word: Ctrl+%c не назначено на нужную раскладку; выполните EnRu install\n", digit)
-		return
-	}
-	for _, key := range [...]uintptr{0x10, 0x11, 0x12, 0x5B, 0x5C, uintptr(digit)} { // Shift, Ctrl, Alt, Win, digit.
-		if state, _, _ := procGetAsyncKeyState.Call(key); state&0x8000 != 0 {
-			fmt.Printf("Word: Ctrl+%c не отправлено, удерживается клавиша 0x%X\n", digit, key)
-			return
-		}
-	}
-	var input [4]keyboardInput
-	ctrl := uint16(vkLeftCtrl)
-	if digit == '2' {
-		ctrl = vkRightCtrl
-	}
-	for i, key := range [...]uint16{ctrl, digit, digit, ctrl} {
-		input[i].Type = 1 // INPUT_KEYBOARD
-		input[i].Key.VK = key
-		input[i].Key.ExtraInfo = wordInputTag
-		if i >= 2 {
-			input[i].Key.Flags = 2 // KEYEVENTF_KEYUP
-		}
-		if key == vkRightCtrl {
-			input[i].Key.Flags |= 1 // KEYEVENTF_EXTENDEDKEY
-		}
-	}
-	if foreground, _, _ := procGetForegroundWindow.Call(); foreground != word {
-		fmt.Println("Word: активное окно изменилось, сочетание не отправлено")
-		return
-	}
-	sent, _, err := procSendInput.Call(uintptr(len(input)), uintptr(unsafe.Pointer(&input[0])), unsafe.Sizeof(input[0]))
-	if sent != uintptr(len(input)) {
-		fmt.Printf("Word: SendInput Ctrl+%c (%d/%d): %v\n", digit, sent, len(input), err)
-		return
-	}
-	fmt.Printf("Word: отправлено системное сочетание Ctrl+%c\n", digit)
 }
 
 func installAutostart() error {
@@ -460,7 +433,13 @@ func startBackground(pair layoutPair) error {
 func startConsole(pair layoutPair, console bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	switchTo = make(chan int, 8)
+	var logf func(string, ...any)
+	if console {
+		logf = func(format string, args ...any) { fmt.Printf(format, args...) }
+	}
+	validateProfile := winhotkey.ProfileValidator([2]string{pair[0].tip, pair[1].tip})
+	switcher := winhotkey.NewSwitcher([2]uintptr{pair[0].hkl, pair[1].hkl}, inputTag, validateProfile, logf)
+	switchTo = make(chan switchRequest, 8)
 	if console && vncTestMode != "" {
 		hookTrace = make(chan ctrlTrace, 64)
 		fmt.Printf("Диагностика VNC: %s\n", vncTestMode)
@@ -482,15 +461,39 @@ func startConsole(pair layoutPair, console bool) error {
 			}
 		}()
 	}
-	go func() {
-		for index := range switchTo {
-			playBeep([2]uint{FreqEn, FreqRu}[index])
-			switchLanguage(pair[index].hkl, pair[index].tip, uint16('1'+index))
-		}
-	}()
+	scopeFailed := false
 	if console {
 		printLayoutPair(pair)
+		local, err := readInputScope()
+		printInputScope(local, err)
+		scopeFailed = err != nil
+		switcher.PrintBindings(logf)
 		fmt.Println("Для остановки нажмите Ctrl+C")
 	}
+	go func() {
+		for req := range switchTo {
+			local, err := readInputScope()
+			if console && err != nil && !scopeFailed {
+				printInputScope(false, err)
+			}
+			scopeFailed = err != nil
+			dispatchSwitch(req, local, err, switcher.Switch, func(index int) {
+				switchLanguage(pair[index].hkl, pair[index].tip, func(word uintptr) {
+					switcher.SwitchDirect(index, word)
+				})
+			}, playBeep)
+		}
+	}()
 	return messageLoop()
+}
+
+func dispatchSwitch(req switchRequest, local bool, scopeErr error, emulated func(int, winhotkey.Foreground), legacy func(int), beep func(uint)) {
+	freq := [2]uint{FreqEn, FreqRu}[req.index]
+	if local && scopeErr == nil {
+		emulated(req.index, req.foreground)
+		beep(freq)
+		return
+	}
+	beep(freq)
+	legacy(req.index)
 }

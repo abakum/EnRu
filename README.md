@@ -25,6 +25,18 @@ Another global keyboard layout switch by clicking the left or right `Ctrl` key<b
 > Примечание: переключение раскладки на macOS использует приватный Text Input Source API (`TISetCurrentKeyboardLayoutInputSource`) и глобальный клавиатурный `CGEventTap`, для чего нужно разрешение Accessibility. Будущее обновление macOS может убрать приватный символ.
 
 ## Usage - использование:
+
+### Windows (`EnRu.exe`, `c1c2.exe`)
+- Tap left/right `Ctrl` to select the first/second input method in the Windows profile. Both programs select existing direct shortcuts for those two methods at startup. Restart the switcher after changing a shortcut or reordering input methods.<br>
+  Короткое нажатие левого/правого `Ctrl` выбирает первый/второй метод ввода в профиле Windows. Обе программы подбирают уже назначенные прямые сочетания при запуске. После их изменения или перестановки методов ввода перезапустите переключатель.
+- `install` tries to add a free shortcut for each of the first two methods that has no direct assignment. Other assignments are left alone. `uninstall` stops the program, removes its Startup shortcut and opens Windows Advanced Key Settings without clearing any shortcuts.<br>
+  `install` подбирает свободное сочетание для каждого из первых двух методов ввода, у которого ещё нет прямого назначения. Остальные назначения не меняются. `uninstall` останавливает программу, убирает её из автозагрузки и открывает системный диалог сочетаний, ничего не очищая.
+- For each unassigned layout, `install` tries `Ctrl`, `Ctrl+Shift`, then left `Alt+Shift` with each top-row digit before moving to the next digit. It starts at `1` for the first layout and `2` for the second, then tries `3` through `9` and `0`. Existing assignments are kept.<br>
+  Для каждой раскладки без назначения `install` пробует `Ctrl`, `Ctrl+Shift`, затем левый `Alt+Shift` с одной и той же цифрой верхнего ряда и только потом переходит к следующей цифре. Начинает с `1` для первой раскладки и с `2` для второй, затем пробует цифры от `3` до `9` и `0`. Имеющиеся назначения сохраняются.
+- `c1c2` always uses the shortcut-based route; `EnRu` uses the same route when Windows is set to use a different input method for each app window. With no usable direct shortcut, it sends one `Win+Space` only when exactly two input methods can be verified and the other layout is active. On the taskbar, focus may move to a shell tooltip; `Win+Space` through it is experimental. Otherwise `EnRu` keeps its original window-message route; Word in that mode still needs a direct shortcut.<br>
+  `c1c2` всегда использует эмуляцию сочетаний; `EnRu` использует тот же путь, если Windows настроена на разные методы ввода для окон. Без подходящего прямого сочетания `Win+Space` отправляется один раз, только если подтверждены ровно два метода ввода и активна другая раскладка. На панели задач фокус может перейти на служебную подсказку оболочки; `Win+Space` через неё пока экспериментальный. В общем режиме или при ошибке чтения настройки `EnRu` сохраняет прежний путь через оконные сообщения; для Word в этом режиме по-прежнему нужно прямое сочетание.
+
+### AutoHotkey (`EnRu.ahk`)
 - Press and release the left `Ctrl` key to switch the keyboard layout to `en_US`![en_US](1.ico).<br>
 Нажми и отпусти левую клавишу `Ctrl` чтоб переключить раскладку клавиатуры на `en_US`![en_US](1.ico).
 - Press and release the right `Ctrl` key to switch the keyboard layout to `ru_Ru`![ru_Ru](2.ico), but if the [![UltraVNC](uvnc.png)](https://uvnc.com/docs/uvnc-viewer/71-viewer-gui.html) window is active, the local keyboard layout will be `en_US`![en_US](1.ico).<br>
